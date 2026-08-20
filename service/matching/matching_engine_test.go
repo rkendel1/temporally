@@ -6364,6 +6364,67 @@ func staticFalseChange(_, _ string, _ enumspb.TaskQueueType, _ func(dynamicconfi
 	return dynamicconfig.StaticGradualChange(false), func() {}
 }
 
+func TestPollTaskShutdownBetweenCacheCheckAndRegistration(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	t.Cleanup(ctrl.Finish)
+
+	namespaceID := "test-namespace-id"
+	workerKey := "test-worker"
+	partition := tqid.UnsafeTaskQueueFamily(namespaceID, "test-queue").TaskQueue(enumspb.TASK_QUEUE_TYPE_WORKFLOW).RootPartition()
+	partitionProto := &taskqueuespb.TaskQueuePartition{
+		TaskQueue:     partition.TaskQueue().Name(),
+		TaskQueueType: partition.TaskType(),
+		PartitionId:   &taskqueuespb.TaskQueuePartition_NormalPartitionId{NormalPartitionId: 0},
+	}
+
+	pollPausedBeforeRegistration := make(chan struct{})
+	continuePoll := make(chan struct{})
+	mockPM := NewMocktaskQueuePartitionManager(ctrl)
+	mockPM.EXPECT().WaitUntilInitialized(gomock.Any()).Return(nil)
+	mockPM.EXPECT().LongPollExpirationInterval().DoAndReturn(func() time.Duration {
+		close(pollPausedBeforeRegistration)
+		<-continuePoll
+		return time.Minute
+	})
+	mockPM.EXPECT().PollTask(gomock.Any(), gomock.Any()).Return(&internalTask{}, false, nil).AnyTimes()
+
+	engine := &matchingEngineImpl{
+		logger:                log.NewNoopLogger(),
+		timeSource:            clock.NewRealTimeSource(),
+		partitions:            map[tqid.PartitionKey]taskQueuePartitionManager{partition.Key(): mockPM},
+		outstandingPollers:    collection.NewSyncMap[string, context.CancelFunc](),
+		workerInstancePollers: workerPollerTracker{pollers: make(map[string]map[string]context.CancelFunc)},
+		shutdownWorkers:       cache.New(shutdownWorkersCacheMaxSize, &cache.Options{TTL: shutdownWorkersCacheTTL}),
+	}
+
+	type pollResult struct {
+		task *internalTask
+		err  error
+	}
+	resultCh := make(chan pollResult, 1)
+	pollCtx := context.WithValue(context.Background(), pollerIDKey, "test-poller")
+	go func() {
+		task, _, err := engine.pollTask(pollCtx, partition, &pollMetadata{workerInstanceKey: workerKey})
+		resultCh <- pollResult{task: task, err: err}
+	}()
+
+	<-pollPausedBeforeRegistration
+	_, err := engine.CancelOutstandingWorkerPollsPartition(context.Background(), &matchingservice.CancelOutstandingWorkerPollsPartitionRequest{
+		NamespaceId:        namespaceID,
+		TaskQueuePartition: partitionProto,
+		Partitions:         []*taskqueuespb.TaskQueuePartition{partitionProto},
+		Workers: []*matchingservice.CancelOutstandingWorkerPollsPartitionRequest_WorkerEntry{
+			{WorkerInstanceKey: workerKey},
+		},
+	})
+	require.NoError(t, err)
+	close(continuePoll)
+
+	result := <-resultCh
+	require.ErrorIs(t, result.err, errNoTasks)
+	require.Nil(t, result.task)
+}
+
 func TestCancelOutstandingWorkerPolls(t *testing.T) {
 	t.Parallel()
 
