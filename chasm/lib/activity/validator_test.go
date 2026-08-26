@@ -554,6 +554,9 @@ func TestValidateAndPopulateStartRequest_CombinesRequestAndCallbackLinks(t *test
 			BlobSizeLimitWarn:          defaultBlobSizeLimitWarn,
 			DefaultActivityRetryPolicy: getDefaultRetrySettings,
 			EnableCallbacks:            func(string) bool { return true },
+			EnabledCallbackKinds: func(string) []callbacks.Kind {
+				return []callbacks.Kind{callbacks.KindNexus}
+			},
 			MaxIDLengthLimit:           func() int { return defaultMaxIDLengthLimit },
 			MaxUserMetadataDetailsSize: defaultMaxUserMetadataDetailsSize,
 			MaxUserMetadataSummarySize: defaultMaxUserMetadataSummarySize,
@@ -580,8 +583,10 @@ func TestValidateAndPopulateStartRequest_CombinesRequestAndCallbackLinks(t *test
 			},
 		}},
 		CompletionCallbacks: []*commonpb.Callback{{
-			Variant: &commonpb.Callback_Internal_{
-				Internal: &commonpb.Callback_Internal{},
+			Variant: &commonpb.Callback_Nexus_{
+				Nexus: &commonpb.Callback_Nexus{
+					Url: "http://localhost/cb",
+				},
 			},
 			Links: []*commonpb.Link{{
 				Variant: &commonpb.Link_BatchJob_{
