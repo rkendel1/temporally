@@ -36,8 +36,8 @@ import (
 type SchedulerWorkflowVersion int64
 
 const (
-	// Versions of workflow logic. When introducing a new version, consider generating a new
-	// history for TestReplays using generate_history.sh.
+	// Versions of workflow logic. When introducing a new version, generate a new history for
+	// TestReplays using generate_history.sh.
 
 	// represents the state before Version is introduced
 	InitialVersion SchedulerWorkflowVersion = 0
@@ -66,6 +66,18 @@ const (
 	LimitMemoSpecSize = 11
 	// trigger immediately timestamp is added to the PatchRequest
 	TriggerImmediatelyTimestamp = 12
+	// MigrationHandoffFixes bundles two V1<->V2 migration-handoff fixes under a
+	// single version so only one activation deploy is needed for both -- see
+	// the TODO on CurrentTweakablePolicies below.
+	//   - Reconcile running-workflow status before evaluating CHASM migration
+	//     eligibility, so an actively-firing schedule can observe an empty
+	//     RunningWorkflows window and migrate instead of deferring forever.
+	//   - Preserve workflow/request IDs already assigned to starts migrated
+	//     from CHASM, preserving idempotency identity across the migration
+	//     handoff.
+	MigrationHandoffFixes = 13
+	// update the desired time for a buffered start when refresh discovers the prior action completed
+	RefreshCompletionDesiredTime = 14
 )
 
 const (
@@ -115,10 +127,13 @@ type (
 		// without modifying state).
 		specBuilder *SpecBuilder
 		cspec       *CompiledSpec
-		// enableCHASMMigration and migrateWithRunningWorkflows are re-evaluated
-		// every iteration inside the "tweakables" MutableSideEffect.
+		// enableCHASMMigration and migrateWithRunningWorkflows are re-evaluated every iteration
+		// inside the "tweakables" MutableSideEffect.
 		enableCHASMMigration        func() bool
 		migrateWithRunningWorkflows func() bool
+		// versionCeiling is read once, when a worker starts running a schedule; the resulting
+		// version is locked for that execution.
+		versionCeiling func() int
 
 		tweakables TweakablePolicies
 
@@ -165,9 +180,6 @@ type (
 
 		EnableCHASMMigration        bool // Whether to automatically migrate this schedule to CHASM (V2)
 		MigrateWithRunningWorkflows bool // Whether to migrate this schedule to CHASM (V2) while it has running workflows
-
-		// When introducing a new field with new workflow logic, consider generating a new
-		// history for TestReplays using generate_history.sh.
 	}
 
 	// this is for backwards compatibility; current code serializes cache as proto
@@ -215,7 +227,9 @@ var (
 		ReuseTimer:                        true,
 		NextTimeCacheV2Size:               14, // see note below
 		SpecFieldLengthLimit:              10,
-		Version:                           TriggerImmediatelyTimestamp,
+		// TODO: bump to MigrationHandoffFixes (13) in a follow-up deploy to
+		// activate both v13 fixes at once.
+		Version: TriggerImmediatelyTimestamp,
 	}
 
 	// Note on NextTimeCacheV2Size: This value must be > FutureActionCountForList. Each
@@ -235,10 +249,11 @@ func SchedulerWorkflow(ctx workflow.Context, args *schedulespb.StartScheduleArgs
 		dynamicconfig.SchedulerSpecWarnIterations.Get(dc),
 		dynamicconfig.SchedulerSpecMaxIterations.Get(dc),
 	)
-	return schedulerWorkflowWithSpecBuilder(ctx, args, specBuilder, disabled, disabled)
+	noClamp := func() int { return -1 }
+	return schedulerWorkflowWithSpecBuilder(ctx, args, specBuilder, disabled, disabled, noClamp)
 }
 
-func schedulerWorkflowWithSpecBuilder(ctx workflow.Context, args *schedulespb.StartScheduleArgs, specBuilder *SpecBuilder, enableCHASMMigration func() bool, migrateWithRunningWorkflows func() bool) error {
+func schedulerWorkflowWithSpecBuilder(ctx workflow.Context, args *schedulespb.StartScheduleArgs, specBuilder *SpecBuilder, enableCHASMMigration func() bool, migrateWithRunningWorkflows func() bool, versionCeiling func() int) error {
 	scheduler := &scheduler{
 		StartScheduleArgs: args,
 		ctx:               ctx,
@@ -251,6 +266,7 @@ func schedulerWorkflowWithSpecBuilder(ctx workflow.Context, args *schedulespb.St
 		specBuilder:                 specBuilder,
 		enableCHASMMigration:        enableCHASMMigration,
 		migrateWithRunningWorkflows: migrateWithRunningWorkflows,
+		versionCeiling:              versionCeiling,
 	}
 	return scheduler.run()
 }
@@ -334,11 +350,29 @@ func (s *scheduler) run() error {
 			)
 		}
 
+		if s.hasMinVersion(MigrationHandoffFixes) &&
+			s.tweakables.EnableCHASMMigration && !s.State.PendingMigration &&
+			s.State.NeedRefresh {
+			s.refreshWorkflows(slices.Clone(s.Info.RunningWorkflows))
+			s.State.NeedRefresh = false
+		}
+
+		// if there's been a rollback, turn off the pending migration flag
+		if s.hasMinVersion(MigrationHandoffFixes) && s.State.PendingMigration {
+			if !s.tweakables.EnableCHASMMigration {
+				s.State.PendingMigration = false
+			}
+		}
+
 		if !s.State.PendingMigration && s.tweakables.EnableCHASMMigration &&
 			(s.tweakables.MigrateWithRunningWorkflows || len(s.Info.RunningWorkflows) == 0) {
 			s.State.PendingMigration = true
 		}
-		if s.State.PendingMigration {
+		// CHASM migration markers are only safe to write at or after version TriggerImmediatelyTimestamp.
+		// A clamped run defers migration without dropping it: PendingMigration stays set, and the migration runs once the ceiling is lifted.
+		if s.State.PendingMigration && !s.hasMinVersion(TriggerImmediatelyTimestamp) {
+			s.logger.Debug("deferring schedule migration to CHASM: recorded version is clamped below migration support")
+		} else if s.State.PendingMigration {
 			err := s.executeMigration()
 			if err == nil {
 				s.logger.Info("schedule migration to CHASM succeeded",
@@ -602,6 +636,31 @@ func (s *scheduler) fillNextTimeCacheV2(start time.Time) {
 	// Run this logic in a SideEffect so that we can fix bugs there without breaking
 	// existing schedule workflows.
 	val := workflow.SideEffect(s.ctx, func(ctx workflow.Context) any {
+		// Versions before UpdateFromPrevious (6) recorded this cache as JSON.
+		// When clamped below 6, keep writing JSON to stay replayable by those versions.
+		if !s.hasMinVersion(UpdateFromPrevious) {
+			cache := jsonNextTimeCacheV2{Version: s.tweakables.Version, Start: start}
+			for t := start; len(cache.Results) < s.tweakables.NextTimeCacheV2Size; {
+				next, err := s.cspec.GetNextTime(s.jitterSeed(), t)
+				if errors.Is(err, ErrComputeLimitExceeded) {
+					s.metrics.Counter(metrics.ScheduleComputeLimitExceeded.Name()).Inc(1)
+					s.logger.Warn("schedule spec next-time search hit the compute limit; taking no further action until the spec is changed")
+					cache.Completed = true
+					break
+				}
+				if next.ComputeLimitWarning {
+					s.metrics.Counter(metrics.ScheduleComputeLimitWarning.Name()).Inc(1)
+					s.logger.Warn("schedule spec next-time search crossed the warn threshold; continuing (spec may be over-excluded)")
+				}
+				if next.Next.IsZero() {
+					cache.Completed = true
+					break
+				}
+				cache.Results = append(cache.Results, next)
+				t = next.Next
+			}
+			return cache
+		}
 		cache := &schedulespb.NextTimeCache{
 			Version:      int64(s.tweakables.Version),
 			StartTime:    timestamppb.New(start),
@@ -960,8 +1019,22 @@ func (s *scheduler) processWatcherResult(id string, f workflow.Future, long bool
 	// starting the next). The legacy path doesn't use deferred starts
 	// (Attempt == -1) like CHASM, so BufferedStarts[0] is always the next
 	// pending start.
-	if long && len(s.State.BufferedStarts) > 0 {
-		s.State.BufferedStarts[0].DesiredTime = res.CloseTime
+	//
+	// Branched by version explicitly (rather than folding hasMinVersion into
+	// shouldBackdateDesiredTime) so replay of histories recorded below
+	// RefreshCompletionDesiredTime keeps taking the old, unconditional-on-long-poll-only path
+	// byte-for-byte -- a mixed-fleet rolling deploy of this very change must not let a
+	// newer binary recompute a different DesiredTime, and therefore a different
+	// continue-as-new Input, than what an older binary already recorded for the same history.
+	if len(s.State.BufferedStarts) > 0 {
+		next := s.State.BufferedStarts[0]
+		if s.hasMinVersion(RefreshCompletionDesiredTime) {
+			if shouldBackdateDesiredTime(long, res.CloseTime, next.DesiredTime, next.ActualTime, s.resolveOverlapPolicy(next.OverlapPolicy)) {
+				next.DesiredTime = res.CloseTime
+			}
+		} else if long {
+			next.DesiredTime = res.CloseTime
+		}
 	}
 
 	s.logger.Debug("started workflow finished", "workflow", id, "status", res.Status, "pause-after-failure", pauseOnFailure, "long", long)
@@ -1009,7 +1082,11 @@ func (s *scheduler) processUpdate(req *schedulespb.FullUpdateRequest) {
 	s.ensureFields()
 	s.compileSpec()
 
-	s.updateCustomSearchAttributes(req.SearchAttributes)
+	// Gated at UpdateFromPrevious (6): the search-attribute upsert shipped in v1.24.0
+	// (https://github.com/temporalio/temporal/pull/5632).
+	if s.hasMinVersion(UpdateFromPrevious) {
+		s.updateCustomSearchAttributes(req.SearchAttributes)
+	}
 
 	// Record customer start workflow memo payload size on each update.
 	s.recordActionPayloadMetrics()
@@ -1319,9 +1396,12 @@ func (s *scheduler) updateTweakables() {
 	// Use MutableSideEffect so that we can change the defaults without breaking determinism.
 	get := func(ctx workflow.Context) any {
 		p := CurrentTweakablePolicies
-		// Re-evaluates migration dynamic config each iteration.
-		p.EnableCHASMMigration = s.enableCHASMMigration()
-		p.MigrateWithRunningWorkflows = s.migrateWithRunningWorkflows()
+		p.Version = s.determineVersion(p.Version)
+		// Only set migration config at/after the TriggerImmediatelyTimestamp version.
+		if p.Version >= TriggerImmediatelyTimestamp {
+			p.EnableCHASMMigration = s.enableCHASMMigration()
+			p.MigrateWithRunningWorkflows = s.migrateWithRunningWorkflows()
+		}
 		return p
 	}
 	eq := func(a, b any) bool { return a.(TweakablePolicies) == b.(TweakablePolicies) }
@@ -1349,6 +1429,45 @@ func (s *scheduler) resolveOverlapPolicy(overlapPolicy enumspb.ScheduleOverlapPo
 		overlapPolicy = enumspb.SCHEDULE_OVERLAP_POLICY_SKIP
 	}
 	return overlapPolicy
+}
+
+// shouldBackdateDesiredTime reports whether a watcher result discovering a workflow's completion
+// should backdate the next buffered start's DesiredTime to that completion's CloseTime, for the
+// purpose of computing ScheduleActionDelay.
+//
+// The long-poll path predates this check and stays unconditional: it always backdates, since a
+// long-poll watcher is only ever installed to wait for the exact workflow the next buffered start
+// is blocked on.
+//
+// The refresh path is conditional: a refresh can discover a completion long after the fact, once
+// an unrelated, later buffered start already exists. Only backdate when the close genuinely came
+// after the next start's own due time (i.e. it was actually blocked waiting on this workflow,
+// e.g. under BUFFER_ONE/BUFFER_ALL/CANCEL_OTHER/TERMINATE_OTHER) and the next start's own resolved
+// overlap policy actually waits for a running workflow to finish. A start whose resolved policy
+// ignores running workflows (ALLOW_ALL, see IgnoresRunningWorkflow) is never blocked by this
+// close, no matter the timing, since processBuffer starts it regardless of isRunning -- and
+// backdating would understate its real delay.
+//
+// refreshWorkflows calls this once per tracked execution, so a run with multiple RunningWorkflows
+// (e.g. ALLOW_ALL runs inherited from before a pre-DontTrackOverlapping version ceiling was
+// lifted) can process several results against the same buffered start in one pass. On the refresh
+// path, only move currentDesiredTime forward -- never let a later-processed but earlier-closing
+// execution overwrite a genuinely later close already recorded this pass, or the start's real
+// blocked duration would be understated.
+func shouldBackdateDesiredTime(
+	long bool,
+	closeTime *timestamppb.Timestamp,
+	currentDesiredTime *timestamppb.Timestamp,
+	nextActualTime *timestamppb.Timestamp,
+	nextResolvedOverlapPolicy enumspb.ScheduleOverlapPolicy,
+) bool {
+	if long {
+		return true
+	}
+	return closeTime != nil &&
+		closeTime.AsTime().After(nextActualTime.AsTime()) &&
+		!IgnoresRunningWorkflow(nextResolvedOverlapPolicy) &&
+		(currentDesiredTime == nil || closeTime.AsTime().After(currentDesiredTime.AsTime()))
 }
 
 func (s *scheduler) addStart(nominalTime, actualTime time.Time, overlapPolicy enumspb.ScheduleOverlapPolicy, manual bool) {
@@ -1473,8 +1592,15 @@ func (s *scheduler) startWorkflow(
 	newWorkflow *workflowpb.NewWorkflowExecutionInfo,
 ) (*schedulepb.ScheduleActionResult, error) {
 	nominalTimeSec := start.NominalTime.AsTime().UTC().Truncate(time.Second)
-	workflowID := newWorkflow.WorkflowId
-	if start.OverlapPolicy == enumspb.SCHEDULE_OVERLAP_POLICY_ALLOW_ALL || s.tweakables.AlwaysAppendTimestamp {
+	workflowID := ""
+	if s.hasMinVersion(MigrationHandoffFixes) {
+		workflowID = start.WorkflowId
+	}
+	if workflowID == "" {
+		workflowID = newWorkflow.WorkflowId
+	}
+	if (!s.hasMinVersion(MigrationHandoffFixes) || start.WorkflowId == "") &&
+		(start.OverlapPolicy == enumspb.SCHEDULE_OVERLAP_POLICY_ALLOW_ALL || s.tweakables.AlwaysAppendTimestamp) {
 		// must match AppendedTimestampForValidation
 		workflowID += "-" + nominalTimeSec.Format(time.RFC3339)
 	}
@@ -1510,6 +1636,13 @@ func (s *scheduler) startWorkflow(
 		reusePolicy = enumspb.WORKFLOW_ID_REUSE_POLICY_ALLOW_DUPLICATE
 	}
 
+	requestID := ""
+	if s.hasMinVersion(MigrationHandoffFixes) {
+		requestID = start.RequestId
+	}
+	if requestID == "" {
+		requestID = s.newUUIDString()
+	}
 	req := &schedulespb.StartWorkflowRequest{
 		Request: &workflowservice.StartWorkflowExecutionRequest{
 			WorkflowId:               workflowID,
@@ -1520,7 +1653,7 @@ func (s *scheduler) startWorkflow(
 			WorkflowRunTimeout:       newWorkflow.WorkflowRunTimeout,
 			WorkflowTaskTimeout:      newWorkflow.WorkflowTaskTimeout,
 			Identity:                 s.identity(),
-			RequestId:                s.newUUIDString(),
+			RequestId:                requestID,
 			WorkflowIdReusePolicy:    reusePolicy,
 			RetryPolicy:              newWorkflow.RetryPolicy,
 			Memo:                     newWorkflow.Memo,
@@ -1723,18 +1856,46 @@ func (s *scheduler) hasMinVersion(version SchedulerWorkflowVersion) bool {
 	return s.tweakables.Version >= version
 }
 
+// determineVersion returns the version to record for this scheduler run.
+// The ceiling is applied on the first evaluation, and the resulting version is locked for the rest of the run.
+func (s *scheduler) determineVersion(defaultVersion SchedulerWorkflowVersion) SchedulerWorkflowVersion {
+
+	// Compare the whole struct, not just Version: a recorded Version of 0 and an unset Version would otherwise look equivalent.
+	if s.tweakables != (TweakablePolicies{}) {
+		return s.tweakables.Version
+	}
+
+	ceiling := s.versionCeiling()
+	if ceiling > int(TriggerImmediatelyTimestamp) {
+		s.logger.Warn("worker.schedulerV1VersionCeiling above the highest version; treated as no clamp",
+			"ceiling", ceiling, "highestVersion", TriggerImmediatelyTimestamp)
+	}
+	return clampVersion(defaultVersion, ceiling)
+}
+
+// clampVersion lowers v to ceiling. A negative ceiling is unset (no clamp); a ceiling at or above
+// the highest version leaves v unchanged.
+func clampVersion(v SchedulerWorkflowVersion, ceiling int) SchedulerWorkflowVersion {
+	if ceiling < 0 {
+		return v
+	}
+	return min(v, SchedulerWorkflowVersion(ceiling))
+}
+
 func panicIfErr(err error) {
 	if err != nil {
 		panic(err)
 	}
 }
 
-func GetListInfoFromStartArgs(args *schedulespb.StartScheduleArgs, now time.Time, specBuilder *SpecBuilder) *schedulepb.ScheduleListInfo {
+func GetListInfoFromStartArgs(args *schedulespb.StartScheduleArgs, now time.Time, specBuilder *SpecBuilder, versionCeiling int) *schedulepb.ScheduleListInfo {
 	// Create a scheduler outside of workflow context with just the fields we need to call
 	// getListInfo. Note that this does not take into account InitialPatch.
+	tweakables := CurrentTweakablePolicies
+	tweakables.Version = clampVersion(tweakables.Version, versionCeiling)
 	s := &scheduler{
 		StartScheduleArgs: args,
-		tweakables:        CurrentTweakablePolicies,
+		tweakables:        tweakables,
 		specBuilder:       specBuilder,
 	}
 	s.ensureFields()
