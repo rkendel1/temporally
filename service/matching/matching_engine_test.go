@@ -6364,10 +6364,26 @@ func staticFalseChange(_, _ string, _ enumspb.TaskQueueType, _ func(dynamicconfi
 	return dynamicconfig.StaticGradualChange(false), func() {}
 }
 
-// TestPollTaskShutdownBeforeRegistration verifies that a poll is rejected when its worker
-// shuts down before the poll registers. The test pauses the poll before registration,
-// shuts down the worker, resumes the poll, and verifies that the poll is rejected.
-func TestPollTaskShutdownBeforeRegistration(t *testing.T) {
+// blockingGetCache pauses after reading from the embedded cache but before returning the value.
+// This lets the test run a worker shutdown after the cache lookup has observed its result.
+type blockingGetCache struct {
+	cache.Cache
+	getCompleted chan struct{}
+	continueGet  chan struct{}
+}
+
+func (c *blockingGetCache) Get(key any) any {
+	// Read before pausing so a concurrent Put does not change the result of this lookup.
+	value := c.Cache.Get(key)
+	close(c.getCompleted)
+	<-c.continueGet
+	return value
+}
+
+// TestPollTaskShutdownDuringCacheCheck verifies that shutdown cannot miss a poll whose cache lookup
+// has already observed no shutdown entry. The test pauses that lookup, shuts down the worker, and
+// verifies that the poll was registered in time for the shutdown request to cancel it.
+func TestPollTaskShutdownDuringCacheCheck(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	t.Cleanup(ctrl.Finish)
 
@@ -6380,17 +6396,24 @@ func TestPollTaskShutdownBeforeRegistration(t *testing.T) {
 		PartitionId:   &taskqueuespb.TaskQueuePartition_NormalPartitionId{NormalPartitionId: 0},
 	}
 
-	pollPausedBeforeRegistration := make(chan struct{})
-	continuePoll := make(chan struct{})
+	cacheGetCompleted := make(chan struct{})
+	continueCacheGet := make(chan struct{})
 	mockPM := NewMocktaskQueuePartitionManager(ctrl)
 	mockPM.EXPECT().WaitUntilInitialized(gomock.Any()).Return(nil)
-	mockPM.EXPECT().LongPollExpirationInterval().DoAndReturn(func() time.Duration {
-		// Pause the poll before it registers itself with the worker poller tracker.
-		close(pollPausedBeforeRegistration)
-		<-continuePoll
-		return time.Minute
+	mockPM.EXPECT().LongPollExpirationInterval().Return(time.Minute)
+	mockPM.EXPECT().PollTask(gomock.Any(), gomock.Any()).DoAndReturn(func(ctx context.Context, _ *pollMetadata) (*internalTask, bool, error) {
+		if ctx.Err() != nil {
+			return nil, false, errNoTasks
+		}
+		// Returning a task makes the test fail if shutdown missed this poll.
+		return &internalTask{}, false, nil
 	})
-	mockPM.EXPECT().PollTask(gomock.Any(), gomock.Any()).Return(&internalTask{}, false, nil).AnyTimes()
+
+	shutdownWorkerCache := &blockingGetCache{
+		Cache:        cache.New(shutdownWorkersCacheMaxSize, &cache.Options{TTL: shutdownWorkersCacheTTL}),
+		getCompleted: cacheGetCompleted,
+		continueGet:  continueCacheGet,
+	}
 
 	engine := &matchingEngineImpl{
 		logger:                log.NewNoopLogger(),
@@ -6398,7 +6421,7 @@ func TestPollTaskShutdownBeforeRegistration(t *testing.T) {
 		partitions:            map[tqid.PartitionKey]taskQueuePartitionManager{partition.Key(): mockPM},
 		outstandingPollers:    collection.NewSyncMap[string, context.CancelFunc](),
 		workerInstancePollers: workerPollerTracker{pollers: make(map[string]map[string]context.CancelFunc)},
-		shutdownWorkers:       cache.New(shutdownWorkersCacheMaxSize, &cache.Options{TTL: shutdownWorkersCacheTTL}),
+		shutdownWorkers:       shutdownWorkerCache,
 	}
 
 	type pollResult struct {
@@ -6412,8 +6435,8 @@ func TestPollTaskShutdownBeforeRegistration(t *testing.T) {
 		resultCh <- pollResult{task: task, err: err}
 	}()
 
-	// Wait until the poll is paused, shut down its worker, and then allow the poll to continue.
-	<-pollPausedBeforeRegistration
+	// Wait until the cache lookup has read nil, then shut down the worker while Get is paused.
+	<-cacheGetCompleted
 	_, err := engine.CancelOutstandingWorkerPollsPartition(context.Background(), &matchingservice.CancelOutstandingWorkerPollsPartitionRequest{
 		NamespaceId:        namespaceID,
 		TaskQueuePartition: partitionProto,
@@ -6422,8 +6445,10 @@ func TestPollTaskShutdownBeforeRegistration(t *testing.T) {
 			{WorkerInstanceKey: workerKey},
 		},
 	})
+
+	// Let Get return the nil value it read before shutdown. The registered poll must already be canceled.
+	close(continueCacheGet)
 	require.NoError(t, err)
-	close(continuePoll)
 
 	result := <-resultCh
 	require.ErrorIs(t, result.err, errNoTasks)
