@@ -6364,26 +6364,37 @@ func staticFalseChange(_, _ string, _ enumspb.TaskQueueType, _ func(dynamicconfi
 	return dynamicconfig.StaticGradualChange(false), func() {}
 }
 
-// blockingGetCache pauses after reading from the embedded cache but before returning the value.
-// This lets the test run a worker shutdown after the cache lookup has observed its result.
-type blockingGetCache struct {
+// cacheThatPausesAfterRead allows a test to pause Cache.Get after the underlying cache value
+// has been read but before that value is returned.
+//
+// Reading before pausing is important: a subsequent Put cannot change the value returned by
+// the already-started Get. This lets a test verify that poll cancellation works even when the
+// poll's cache read misses shutdown.
+type cacheThatPausesAfterRead struct {
 	cache.Cache
-	getCompleted chan struct{}
-	continueGet  chan struct{}
+	readFinished     chan struct{}
+	allowGetToReturn chan struct{}
 }
 
-func (c *blockingGetCache) Get(key any) any {
-	// Read before pausing so a concurrent Put does not change the result of this lookup.
+func (c *cacheThatPausesAfterRead) Get(key any) any {
 	value := c.Cache.Get(key)
-	close(c.getCompleted)
-	<-c.continueGet
+	close(c.readFinished)
+	<-c.allowGetToReturn
 	return value
 }
 
-// TestPollTaskShutdownDuringCacheCheck verifies that shutdown cannot miss a poll whose cache lookup
-// has already observed no shutdown entry. The test pauses that lookup, shuts down the worker, and
-// verifies that the poll was registered in time for the shutdown request to cancel it.
-func TestPollTaskShutdownDuringCacheCheck(t *testing.T) {
+// TestPollTaskShutdownAfterCacheRead verifies this interleaving:
+//
+//  1. The poll registers itself for worker-shutdown cancellation.
+//  2. The poll reads the shutdown cache and observes no shutdown.
+//  3. The cache Get pauses before returning that result.
+//  4. Shutdown marks the worker and cancels its registered polls.
+//  5. Get returns its previously captured "not shut down" result.
+//  6. The poll must still receive no task because shutdown canceled it.
+//
+// Before the fix, registration occurred after the cache lookup. Therefore, step 4 found no
+// registered poll, and the poll could continue and receive a task after shutdown.
+func TestPollTaskShutdownAfterCacheRead(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	t.Cleanup(ctrl.Finish)
 
@@ -6396,8 +6407,8 @@ func TestPollTaskShutdownDuringCacheCheck(t *testing.T) {
 		PartitionId:   &taskqueuespb.TaskQueuePartition_NormalPartitionId{NormalPartitionId: 0},
 	}
 
-	cacheGetCompleted := make(chan struct{})
-	continueCacheGet := make(chan struct{})
+	cacheReadFinished := make(chan struct{})
+	allowCacheGetToReturn := make(chan struct{})
 	mockPM := NewMocktaskQueuePartitionManager(ctrl)
 	mockPM.EXPECT().WaitUntilInitialized(gomock.Any()).Return(nil)
 	mockPM.EXPECT().LongPollExpirationInterval().Return(time.Minute)
@@ -6409,10 +6420,10 @@ func TestPollTaskShutdownDuringCacheCheck(t *testing.T) {
 		return &internalTask{}, false, nil
 	})
 
-	shutdownWorkerCache := &blockingGetCache{
-		Cache:        cache.New(shutdownWorkersCacheMaxSize, &cache.Options{TTL: shutdownWorkersCacheTTL}),
-		getCompleted: cacheGetCompleted,
-		continueGet:  continueCacheGet,
+	shutdownWorkerCache := &cacheThatPausesAfterRead{
+		Cache:            cache.New(shutdownWorkersCacheMaxSize, &cache.Options{TTL: shutdownWorkersCacheTTL}),
+		readFinished:     cacheReadFinished,
+		allowGetToReturn: allowCacheGetToReturn,
 	}
 
 	engine := &matchingEngineImpl{
@@ -6435,8 +6446,10 @@ func TestPollTaskShutdownDuringCacheCheck(t *testing.T) {
 		resultCh <- pollResult{task: task, err: err}
 	}()
 
-	// Wait until the cache lookup has read nil, then shut down the worker while Get is paused.
-	<-cacheGetCompleted
+	// Wait for step 2: Get has captured nil but has not returned.
+	<-cacheReadFinished
+
+	// Step 4: shutdown must find and cancel the already-registered poll.
 	_, err := engine.CancelOutstandingWorkerPollsPartition(context.Background(), &matchingservice.CancelOutstandingWorkerPollsPartitionRequest{
 		NamespaceId:        namespaceID,
 		TaskQueuePartition: partitionProto,
@@ -6446,12 +6459,12 @@ func TestPollTaskShutdownDuringCacheCheck(t *testing.T) {
 		},
 	})
 
-	// Let Get return the nil value it read before shutdown. The registered poll must already be canceled.
-	close(continueCacheGet)
+	// Step 5: let Get return the nil value it captured before shutdown.
+	close(allowCacheGetToReturn)
 	require.NoError(t, err)
 
 	result := <-resultCh
-	require.ErrorIs(t, result.err, errNoTasks)
+	require.ErrorIs(t, result.err, errNoTasks, "poll must be canceled even though its cache read did not observe shutdown")
 	require.Nil(t, result.task)
 }
 
