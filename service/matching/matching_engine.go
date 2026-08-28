@@ -3049,7 +3049,7 @@ func (e *matchingEngineImpl) pollTask(
 		// Check whether the worker has already shut down. Do this after registration so the
 		// poll is either rejected here or canceled by a concurrent shutdown request.
 		if e.shutdownWorkers.Get(workerInstanceKey) != nil {
-			e.logger.Info("Rejecting poll from recently-shutdown worker",
+			e.logger.Debug("Rejecting poll from recently-shutdown worker",
 				tag.WorkflowNamespaceID(partition.NamespaceId()),
 				tag.WorkflowTaskQueueName(partition.TaskQueue().Name()),
 				tag.WorkflowTaskQueueType(partition.TaskType()),
