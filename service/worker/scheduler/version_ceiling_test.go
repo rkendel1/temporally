@@ -8,6 +8,7 @@ import (
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	schedulepb "go.temporal.io/api/schedule/v1"
+	"go.temporal.io/sdk/log"
 	"go.temporal.io/sdk/workflow"
 	schedulespb "go.temporal.io/server/api/schedule/v1"
 	schedulerpb "go.temporal.io/server/chasm/lib/scheduler/gen/schedulerpb/v1"
@@ -15,19 +16,34 @@ import (
 	"google.golang.org/protobuf/types/known/durationpb"
 )
 
+type warningLogger struct {
+	warnings []string
+}
+
+var _ log.Logger = (*warningLogger)(nil)
+
+func (*warningLogger) Debug(string, ...any) {}
+func (*warningLogger) Info(string, ...any)  {}
+func (l *warningLogger) Warn(msg string, _ ...any) {
+	l.warnings = append(l.warnings, msg)
+}
+func (*warningLogger) Error(string, ...any) {}
+
 func TestDetermineVersionTransitions(t *testing.T) {
 	for _, tc := range []struct {
 		name            string
 		defaultVersion  SchedulerWorkflowVersion
 		recordedVersion SchedulerWorkflowVersion
 		ceiling         int
+		override        int
 		wantVersion     SchedulerWorkflowVersion
 		wantCeiling     int
 	}{
 		{
-			name:           "no ceiling uses the default",
+			name:           "no ceiling or override uses the default",
 			defaultVersion: TriggerImmediatelyTimestamp,
 			ceiling:        -1,
+			override:       -1,
 			wantVersion:    TriggerImmediatelyTimestamp,
 			wantCeiling:    -1,
 		},
@@ -35,6 +51,7 @@ func TestDetermineVersionTransitions(t *testing.T) {
 			name:           "zero is a ceiling",
 			defaultVersion: TriggerImmediatelyTimestamp,
 			ceiling:        0,
+			override:       -1,
 			wantVersion:    InitialVersion,
 			wantCeiling:    0,
 		},
@@ -42,6 +59,7 @@ func TestDetermineVersionTransitions(t *testing.T) {
 			name:           "ceiling caps the default",
 			defaultVersion: oldPeerCeiling + 1,
 			ceiling:        oldPeerCeiling,
+			override:       -1,
 			wantVersion:    oldPeerCeiling,
 			wantCeiling:    oldPeerCeiling,
 		},
@@ -50,6 +68,7 @@ func TestDetermineVersionTransitions(t *testing.T) {
 			defaultVersion:  oldPeerCeiling,
 			recordedVersion: oldPeerCeiling + 1,
 			ceiling:         oldPeerCeiling,
+			override:        -1,
 			wantVersion:     oldPeerCeiling + 1,
 			wantCeiling:     oldPeerCeiling,
 		},
@@ -58,6 +77,7 @@ func TestDetermineVersionTransitions(t *testing.T) {
 			defaultVersion:  MigrationHandoffFixes,
 			recordedVersion: oldPeerCeiling,
 			ceiling:         int(MigrationHandoffFixes),
+			override:        -1,
 			wantVersion:     MigrationHandoffFixes,
 			wantCeiling:     int(MigrationHandoffFixes),
 		},
@@ -66,16 +86,79 @@ func TestDetermineVersionTransitions(t *testing.T) {
 			defaultVersion:  MigrationHandoffFixes,
 			recordedVersion: oldPeerCeiling,
 			ceiling:         -1,
+			override:        -1,
 			wantVersion:     MigrationHandoffFixes,
 			wantCeiling:     -1,
 		},
+		{
+			name:           "valid override advances the version",
+			defaultVersion: TriggerImmediatelyTimestamp,
+			ceiling:        -1,
+			override:       int(LatestSchedulerWorkflowVersion),
+			wantVersion:    LatestSchedulerWorkflowVersion,
+			wantCeiling:    -1,
+		},
+		{
+			name:           "ceiling caps an override",
+			defaultVersion: TriggerImmediatelyTimestamp,
+			ceiling:        int(MigrationHandoffFixes),
+			override:       int(LatestSchedulerWorkflowVersion),
+			wantVersion:    MigrationHandoffFixes,
+			wantCeiling:    int(MigrationHandoffFixes),
+		},
+		{
+			name:           "override below the default is ignored",
+			defaultVersion: TriggerImmediatelyTimestamp,
+			ceiling:        -1,
+			override:       int(TriggerImmediatelyTimestamp) - 1,
+			wantVersion:    TriggerImmediatelyTimestamp,
+			wantCeiling:    -1,
+		},
+		{
+			name:           "override above the latest supported version is ignored",
+			defaultVersion: TriggerImmediatelyTimestamp,
+			ceiling:        -1,
+			override:       int(LatestSchedulerWorkflowVersion) + 1,
+			wantVersion:    TriggerImmediatelyTimestamp,
+			wantCeiling:    -1,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			version, ceiling := determineVersionTransition(tc.defaultVersion, tc.recordedVersion, tc.ceiling)
+			version, ceiling := determineVersionTransition(tc.defaultVersion, tc.recordedVersion, tc.ceiling, tc.override)
 			require.Equal(t, tc.wantVersion, version)
 			require.Equal(t, tc.wantCeiling, ceiling)
 		})
 	}
+}
+
+func TestDetermineVersionDiagnostics(t *testing.T) {
+	t.Run("deduplicates invalid override warnings", func(t *testing.T) {
+		logger := &warningLogger{}
+		s := &scheduler{
+			logger:          logger,
+			versionCeiling:  func() int { return -1 },
+			versionOverride: func() int { return int(LatestSchedulerWorkflowVersion) + 1 },
+		}
+
+		s.determineVersion(TriggerImmediatelyTimestamp)
+		s.determineVersion(TriggerImmediatelyTimestamp)
+
+		require.Equal(t, []string{"worker.schedulerV1VersionOverride is outside the supported range; ignored"}, logger.warnings)
+	})
+
+	t.Run("does not report a ceiling that caps an override as ineffective", func(t *testing.T) {
+		logger := &warningLogger{}
+		s := &scheduler{
+			logger:          logger,
+			versionCeiling:  func() int { return int(MigrationHandoffFixes) },
+			versionOverride: func() int { return int(LatestSchedulerWorkflowVersion) },
+		}
+
+		version, _ := s.determineVersion(TriggerImmediatelyTimestamp)
+
+		require.Equal(t, SchedulerWorkflowVersion(MigrationHandoffFixes), version)
+		require.Empty(t, logger.warnings)
+	})
 }
 
 // TestVersionCeilingDefersCHASMMigration verifies that a clamp below the CHASM gate keeps
@@ -139,12 +222,40 @@ func (s *workflowSuite) TestVersionCeilingLiftAdvancesWithinRun() {
 	s.Equal(1, migrateCalls)
 }
 
+func (s *workflowSuite) TestVersionOverrideAdvancesWithinRunAfterCeilingLift() {
+	migrateCalls := 0
+	s.expectMigrate(&migrateCalls)
+
+	ceiling := int(oldPeerCeiling)
+	s.env.RegisterDelayedCallback(func() {
+		ceiling = -1
+		s.env.SignalWorkflow(SignalNameMigrateToChasm, nil)
+	}, 30*time.Minute)
+
+	s.runWorkflowFn(func(ctx workflow.Context, args *schedulespb.StartScheduleArgs) error {
+		return schedulerWorkflowWithSpecBuilder(ctx, args, newSpecBuilderForTest(0, 0), schedulerDynamicConfig{
+			enableCHASMMigration:        func() bool { return true },
+			migrateWithRunningWorkflows: func() bool { return true },
+			versionCeiling:              func() int { return ceiling },
+			versionOverride:             func() int { return int(LatestSchedulerWorkflowVersion) },
+		})
+	}, pausedHourlySchedule(), 0)
+
+	s.True(s.env.IsWorkflowCompleted())
+	s.Require().NoError(s.env.GetWorkflowError())
+	s.Equal(1, migrateCalls)
+}
+
 // oldPeerCeiling is one below the CHASM migration gate, modeling an older rollback peer that has no CHASM scheduler.
 const oldPeerCeiling = TriggerImmediatelyTimestamp - 1
 
 func (s *workflowSuite) runWithCeiling(enableCHASMMigration, migrateWithRunningWorkflows func() bool, versionCeiling func() int, sched *schedulepb.Schedule, iterations int) {
 	s.runWorkflowFn(func(ctx workflow.Context, args *schedulespb.StartScheduleArgs) error {
-		return schedulerWorkflowWithSpecBuilder(ctx, args, newSpecBuilderForTest(0, 0), enableCHASMMigration, migrateWithRunningWorkflows, versionCeiling)
+		return schedulerWorkflowWithSpecBuilder(ctx, args, newSpecBuilderForTest(0, 0), schedulerDynamicConfig{
+			enableCHASMMigration:        enableCHASMMigration,
+			migrateWithRunningWorkflows: migrateWithRunningWorkflows,
+			versionCeiling:              versionCeiling,
+		})
 	}, sched, iterations)
 }
 

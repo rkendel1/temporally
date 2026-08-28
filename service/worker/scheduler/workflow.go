@@ -78,6 +78,8 @@ const (
 	MigrationHandoffFixes = 13
 	// update the desired time for a buffered start when refresh discovers the prior action completed
 	RefreshCompletionDesiredTime = 14
+	// LatestSchedulerWorkflowVersion is the newest workflow behavior this binary can activate.
+	LatestSchedulerWorkflowVersion SchedulerWorkflowVersion = RefreshCompletionDesiredTime
 )
 
 const (
@@ -125,17 +127,16 @@ type (
 		// SpecBuilder is technically a non-deterministic dependency, but it's safe as
 		// long as we only call methods on cspec inside of SideEffect (or in a query
 		// without modifying state).
-		specBuilder *SpecBuilder
-		cspec       *CompiledSpec
-		// enableCHASMMigration and migrateWithRunningWorkflows are re-evaluated every iteration
-		// inside the "tweakables" MutableSideEffect.
+		specBuilder                 *SpecBuilder
+		cspec                       *CompiledSpec
 		enableCHASMMigration        func() bool
 		migrateWithRunningWorkflows func() bool
-		// versionCeiling is re-evaluated every iteration inside the "tweakables" MutableSideEffect.
-		// The version cannot decrease, but raising the ceiling can advance it on the next iteration.
-		versionCeiling        func() int
-		lastVersionCeiling    int
-		hasLastVersionCeiling bool
+		versionCeiling              func() int
+		versionOverride             func() int
+		lastVersionCeiling          int
+		hasLastVersionCeiling       bool
+		lastVersionOverride         int
+		hasLastVersionOverride      bool
 
 		tweakables TweakablePolicies
 
@@ -245,18 +246,35 @@ var (
 	errUpdateConflict = errors.New("conflicting concurrent update")
 )
 
+type schedulerDynamicConfig struct {
+	enableCHASMMigration        func() bool
+	migrateWithRunningWorkflows func() bool
+	versionCeiling              func() int
+	versionOverride             func() int
+}
+
 func SchedulerWorkflow(ctx workflow.Context, args *schedulespb.StartScheduleArgs) error {
-	disabled := func() bool { return false }
 	dc := dynamicconfig.NewNoopCollection()
 	specBuilder := NewSpecBuilder(
 		dynamicconfig.SchedulerSpecWarnIterations.Get(dc),
 		dynamicconfig.SchedulerSpecMaxIterations.Get(dc),
 	)
-	noClamp := func() int { return -1 }
-	return schedulerWorkflowWithSpecBuilder(ctx, args, specBuilder, disabled, disabled, noClamp)
+	return schedulerWorkflowWithSpecBuilder(ctx, args, specBuilder, schedulerDynamicConfig{})
 }
 
-func schedulerWorkflowWithSpecBuilder(ctx workflow.Context, args *schedulespb.StartScheduleArgs, specBuilder *SpecBuilder, enableCHASMMigration func() bool, migrateWithRunningWorkflows func() bool, versionCeiling func() int) error {
+func schedulerWorkflowWithSpecBuilder(ctx workflow.Context, args *schedulespb.StartScheduleArgs, specBuilder *SpecBuilder, config schedulerDynamicConfig) error {
+	if config.enableCHASMMigration == nil {
+		config.enableCHASMMigration = func() bool { return false }
+	}
+	if config.migrateWithRunningWorkflows == nil {
+		config.migrateWithRunningWorkflows = func() bool { return false }
+	}
+	if config.versionCeiling == nil {
+		config.versionCeiling = func() int { return -1 }
+	}
+	if config.versionOverride == nil {
+		config.versionOverride = func() int { return -1 }
+	}
 	scheduler := &scheduler{
 		StartScheduleArgs: args,
 		ctx:               ctx,
@@ -267,9 +285,10 @@ func schedulerWorkflowWithSpecBuilder(ctx workflow.Context, args *schedulespb.St
 			metrics.ScheduleBackendTag: metrics.ScheduleBackendLegacy,
 		}),
 		specBuilder:                 specBuilder,
-		enableCHASMMigration:        enableCHASMMigration,
-		migrateWithRunningWorkflows: migrateWithRunningWorkflows,
-		versionCeiling:              versionCeiling,
+		enableCHASMMigration:        config.enableCHASMMigration,
+		migrateWithRunningWorkflows: config.migrateWithRunningWorkflows,
+		versionCeiling:              config.versionCeiling,
+		versionOverride:             config.versionOverride,
 	}
 	return scheduler.run()
 }
@@ -1128,6 +1147,12 @@ func (s *scheduler) handleMigrateSignal(ch workflow.ReceiveChannel, _ bool) {
 		"namespace", s.State.Namespace,
 		"schedule-id", s.State.ScheduleId,
 	)
+	if !s.tweakables.EnableCHASMMigration {
+		s.logger.Error("failed assertion: received migrate signal while CHASM migration is disabled",
+			"namespace", s.State.Namespace,
+			"schedule-id", s.State.ScheduleId,
+		)
+	}
 	s.State.PendingMigration = true
 }
 
@@ -1863,19 +1888,29 @@ func (s *scheduler) hasMinVersion(version SchedulerWorkflowVersion) bool {
 // the latest ceiling is applied on each iteration.
 func (s *scheduler) determineVersion(defaultVersion SchedulerWorkflowVersion) (SchedulerWorkflowVersion, int) {
 	ceiling := s.versionCeiling()
+	override := s.versionOverride()
+	validOverride := override >= int(defaultVersion) && override <= int(LatestSchedulerWorkflowVersion)
 	if ceiling != s.lastVersionCeiling || !s.hasLastVersionCeiling {
-		if ceiling > int(defaultVersion) {
+		if ceiling > int(resolveVersionBeforeCeiling(defaultVersion, override)) {
 			s.logger.Warn("worker.schedulerV1VersionCeiling above the version this binary records; no effect",
 				"ceiling", ceiling, "recordedVersion", defaultVersion)
 		}
 		s.lastVersionCeiling = ceiling
 		s.hasLastVersionCeiling = true
 	}
-	return determineVersionTransition(defaultVersion, s.tweakables.Version, ceiling)
+	if override != s.lastVersionOverride || !s.hasLastVersionOverride {
+		if override >= 0 && !validOverride {
+			s.logger.Warn("worker.schedulerV1VersionOverride is outside the supported range; ignored",
+				"override", override, "defaultVersion", defaultVersion, "latestSupportedVersion", LatestSchedulerWorkflowVersion)
+		}
+		s.lastVersionOverride = override
+		s.hasLastVersionOverride = true
+	}
+	return determineVersionTransition(defaultVersion, s.tweakables.Version, ceiling, override)
 }
 
-func determineVersionTransition(defaultVersion, recordedVersion SchedulerWorkflowVersion, ceiling int) (SchedulerWorkflowVersion, int) {
-	return max(clampVersion(defaultVersion, ceiling), recordedVersion), ceiling
+func determineVersionTransition(defaultVersion, recordedVersion SchedulerWorkflowVersion, ceiling, override int) (SchedulerWorkflowVersion, int) {
+	return max(resolveVersion(defaultVersion, ceiling, override), recordedVersion), ceiling
 }
 
 // clampVersion lowers v to ceiling. A negative ceiling is unset (no clamp); a ceiling at or above
@@ -1887,17 +1922,34 @@ func clampVersion(v SchedulerWorkflowVersion, ceiling int) SchedulerWorkflowVers
 	return min(v, SchedulerWorkflowVersion(ceiling))
 }
 
+// resolveVersion applies a valid override, then lowers the result to the ceiling.
+func resolveVersion(v SchedulerWorkflowVersion, ceiling, override int) SchedulerWorkflowVersion {
+	return clampVersion(resolveVersionBeforeCeiling(v, override), ceiling)
+}
+
+func resolveVersionBeforeCeiling(v SchedulerWorkflowVersion, override int) SchedulerWorkflowVersion {
+	if override >= int(v) && override <= int(LatestSchedulerWorkflowVersion) {
+		return SchedulerWorkflowVersion(override)
+	}
+	return v
+}
+
 func panicIfErr(err error) {
 	if err != nil {
 		panic(err)
 	}
 }
 
-func GetListInfoFromStartArgs(args *schedulespb.StartScheduleArgs, now time.Time, specBuilder *SpecBuilder, versionCeiling int) *schedulepb.ScheduleListInfo {
+type VersionSelection struct {
+	Ceiling  int
+	Override int
+}
+
+func GetListInfoFromStartArgs(args *schedulespb.StartScheduleArgs, now time.Time, specBuilder *SpecBuilder, selection VersionSelection) *schedulepb.ScheduleListInfo {
 	// Create a scheduler outside of workflow context with just the fields we need to call
 	// getListInfo. Note that this does not take into account InitialPatch.
 	tweakables := CurrentTweakablePolicies
-	tweakables.Version = clampVersion(tweakables.Version, versionCeiling)
+	tweakables.Version = resolveVersion(tweakables.Version, selection.Ceiling, selection.Override)
 	s := &scheduler{
 		StartScheduleArgs: args,
 		tweakables:        tweakables,
