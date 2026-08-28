@@ -6364,6 +6364,9 @@ func staticFalseChange(_, _ string, _ enumspb.TaskQueueType, _ func(dynamicconfi
 	return dynamicconfig.StaticGradualChange(false), func() {}
 }
 
+// TestPollTaskShutdownBetweenCacheCheckAndRegistration reproduces the former race by pausing a poll
+// between the old shutdown-cache check and poll registration. It shuts down the worker while the poll
+// is paused, resumes the poll, and verifies that the poll is rejected.
 func TestPollTaskShutdownBetweenCacheCheckAndRegistration(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	t.Cleanup(ctrl.Finish)
@@ -6382,6 +6385,7 @@ func TestPollTaskShutdownBetweenCacheCheckAndRegistration(t *testing.T) {
 	mockPM := NewMocktaskQueuePartitionManager(ctrl)
 	mockPM.EXPECT().WaitUntilInitialized(gomock.Any()).Return(nil)
 	mockPM.EXPECT().LongPollExpirationInterval().DoAndReturn(func() time.Duration {
+		// Pause the poll before it registers itself with the worker poller tracker.
 		close(pollPausedBeforeRegistration)
 		<-continuePoll
 		return time.Minute
@@ -6408,6 +6412,7 @@ func TestPollTaskShutdownBetweenCacheCheckAndRegistration(t *testing.T) {
 		resultCh <- pollResult{task: task, err: err}
 	}()
 
+	// Wait until the poll is paused, shut down its worker, and then allow the poll to continue.
 	<-pollPausedBeforeRegistration
 	_, err := engine.CancelOutstandingWorkerPollsPartition(context.Background(), &matchingservice.CancelOutstandingWorkerPollsPartitionRequest{
 		NamespaceId:        namespaceID,

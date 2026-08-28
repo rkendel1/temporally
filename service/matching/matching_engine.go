@@ -3040,12 +3040,14 @@ func (e *matchingEngineImpl) pollTask(
 	defer cancel()
 
 	if workerInstanceKey != "" {
-		// Register before checking the shutdown cache so shutdown either cancels this poll or
-		// leaves a cache entry that rejects it. Use UUID because pollerID is reused when forwarded.
+		// Register the poll so a shutdown request can cancel any outstanding polls for this worker.
+		// Use UUID because pollerID is reused when forwarded.
 		pollerTrackerKey := uuid.NewString()
 		e.workerInstancePollers.Add(workerInstanceKey, pollerTrackerKey, cancel)
 		defer e.workerInstancePollers.Remove(workerInstanceKey, pollerTrackerKey)
 
+		// Check whether the worker has already shut down. Do this after registering
+		// so a concurrent shutdown cannot miss this poll.
 		if e.shutdownWorkers.Get(workerInstanceKey) != nil {
 			e.logger.Info("Rejecting poll from recently-shutdown worker",
 				tag.WorkflowNamespaceID(partition.NamespaceId()),
