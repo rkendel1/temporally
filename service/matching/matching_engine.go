@@ -3046,8 +3046,8 @@ func (e *matchingEngineImpl) pollTask(
 		e.workerInstancePollers.Add(workerInstanceKey, pollerTrackerKey, cancel)
 		defer e.workerInstancePollers.Remove(workerInstanceKey, pollerTrackerKey)
 
-		// Check whether the worker has already shut down. Do this after registering
-		// so a concurrent shutdown cannot miss this poll.
+		// Check whether the worker has already shut down. Do this after registration so the
+		// poll is either rejected here or canceled by a concurrent shutdown request.
 		if e.shutdownWorkers.Get(workerInstanceKey) != nil {
 			e.logger.Info("Rejecting poll from recently-shutdown worker",
 				tag.WorkflowNamespaceID(partition.NamespaceId()),

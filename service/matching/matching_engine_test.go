@@ -6364,10 +6364,10 @@ func staticFalseChange(_, _ string, _ enumspb.TaskQueueType, _ func(dynamicconfi
 	return dynamicconfig.StaticGradualChange(false), func() {}
 }
 
-// TestPollTaskShutdownBetweenCacheCheckAndRegistration reproduces the former race by pausing a poll
-// between the old shutdown-cache check and poll registration. It shuts down the worker while the poll
-// is paused, resumes the poll, and verifies that the poll is rejected.
-func TestPollTaskShutdownBetweenCacheCheckAndRegistration(t *testing.T) {
+// TestPollTaskShutdownBeforeRegistration verifies that a poll is rejected when its worker
+// shuts down before the poll registers. The test pauses the poll before registration,
+// shuts down the worker, resumes the poll, and verifies that the poll is rejected.
+func TestPollTaskShutdownBeforeRegistration(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	t.Cleanup(ctrl.Finish)
 
