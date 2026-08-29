@@ -293,8 +293,8 @@ func (s *outboundQueueActiveTaskExecutorSuite) TestExecute_WorkerCommandsTask_Ex
 	}
 
 	s.mockExecutable.EXPECT().GetTask().Return(task).AnyTimes()
-	// Default WorkerCommandsMaxAttempts is 3; use a higher value to trigger the drop.
-	s.mockExecutable.EXPECT().Attempt().Return(4).AnyTimes()
+	// Default WorkerCommandsMaxAttempts is 5; use a higher value to trigger the drop.
+	s.mockExecutable.EXPECT().Attempt().Return(6).AnyTimes()
 	s.mockExecutable.EXPECT().GetWorkflowID().Return("").AnyTimes()
 
 	result := s.executor.Execute(ctx, s.mockExecutable)
