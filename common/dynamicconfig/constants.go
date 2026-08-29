@@ -213,7 +213,7 @@ in the consistent hash ring used by ringpop. Changing it may cause service disru
 	WorkerCommandsDispatchTimeout = NewGlobalDurationSetting(
 		"system.workerCommandsDispatchTimeout",
 		5*time.Second,
-		`WorkerCommandsDispatchTimeout is the timeout for dispatching worker commands to a worker via Nexus.`,
+		`WorkerCommandsDispatchTimeout is the timeout for dispatching worker commands to a worker via Nexus. If this timeout is hit, the command is dropped without retry, assuming the worker is gone.`,
 	)
 	WorkerCommandsMaxAttempts = NewGlobalIntSetting(
 		"system.workerCommandsMaxAttempts",
