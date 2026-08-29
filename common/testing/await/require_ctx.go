@@ -43,21 +43,23 @@ func hardDeadlockTimeout() time.Duration {
 const postAwaitTimeoutReserve = 10 * time.Second
 
 // Require polls condition until it returns without assertion failures, or
-// until ctx is canceled or timeout expires (whichever is earliest).
+// until ctx is canceled or the test context timeout expires (whichever is
+// earliest).
 //
 // Pass the *await.T to require.*/assert.* — failures cause a retry, not a
 // test failure. Use t.Context() inside the callback to honor the timeout.
-// The poll interval argument is retained for source compatibility and ignored.
-func Require(ctx context.Context, tb testing.TB, condition func(*T), timeout, _ time.Duration) {
+// The timeout and poll interval arguments are retained for source compatibility
+// and ignored.
+func Require(ctx context.Context, tb testing.TB, condition func(*T), _, _ time.Duration) {
 	tb.Helper()
-	run(ctx, tb, condition, legacyConfig(timeout, ""), "Require", requireMisuseHint, true)
+	run(ctx, tb, condition, legacyConfig(""), "Require", requireMisuseHint, true)
 }
 
 // Requiref is like [Require] but adds a formatted message to the timeout
-// failure. Its poll interval argument is also ignored.
-func Requiref(ctx context.Context, tb testing.TB, condition func(*T), timeout, _ time.Duration, msg string, args ...any) {
+// failure. Its timeout and poll interval arguments are also ignored.
+func Requiref(ctx context.Context, tb testing.TB, condition func(*T), _, _ time.Duration, msg string, args ...any) {
 	tb.Helper()
-	run(ctx, tb, condition, legacyConfig(timeout, fmt.Sprintf(msg, args...)), "Requiref", requireMisuseHint, true)
+	run(ctx, tb, condition, legacyConfig(fmt.Sprintf(msg, args...)), "Requiref", requireMisuseHint, true)
 }
 
 func run(
