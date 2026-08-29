@@ -217,8 +217,8 @@ in the consistent hash ring used by ringpop. Changing it may cause service disru
 	)
 	WorkerCommandsMaxAttempts = NewGlobalIntSetting(
 		"system.workerCommandsMaxAttempts",
-		5,
-		`WorkerCommandsMaxAttempts is the maximum number of dispatch attempts for a worker commands task before dropping it.`,
+		30,
+		`WorkerCommandsMaxAttempts is the maximum number of dispatch attempts for a worker commands task before dropping it. With the default task reschedule backoff (initial=1s, coefficient=1.1), 30 attempts covers ~2 minutes of retries, enough to ride out a matching rolling restart.`,
 	)
 	NamespaceMinRetentionGlobal = NewGlobalDurationSetting(
 		"system.namespaceMinRetentionGlobal",
