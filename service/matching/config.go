@@ -137,7 +137,9 @@ type (
 		PollerScalingWaitTime               dynamicconfig.DurationPropertyFnWithTaskQueueFilter
 		PollerScalingDecisionsPerSecond     dynamicconfig.FloatPropertyFnWithTaskQueueFilter
 		PollerScalingTaskAddToDispatchRatio dynamicconfig.FloatPropertyFnWithTaskQueueFilter
+		PollerScalingSyncMatchRatio         dynamicconfig.FloatPropertyFnWithTaskQueueFilter
 		EnablePollerScalingDecisionMetrics  dynamicconfig.BoolPropertyFnWithTaskQueueFilter
+		UseImprovedSignalsForPollerScaling  dynamicconfig.BoolPropertyFnWithTaskQueueFilter
 
 		FairnessCounter               dynamicconfig.TypedPropertyFnWithTaskQueueFilter[counter.CounterParams]
 		FairnessPassDither            dynamicconfig.BoolPropertyFnWithTaskQueueFilter
@@ -231,7 +233,9 @@ type (
 		PollerScalingWaitTime               func() time.Duration
 		PollerScalingDecisionsPerSecond     func() float64
 		PollerScalingTaskAddToDispatchRatio func() float64
+		PollerScalingSyncMatchRatio         func() float64
 		EnablePollerScalingDecisionMetrics  func() bool
+		UseImprovedSignalsForPollerScaling  func() bool
 
 		FairnessCounter               func() counter.CounterParams
 		FairnessPassDither            func() bool
@@ -384,7 +388,9 @@ func NewConfig(
 		PollerScalingWaitTime:               dynamicconfig.MatchingPollerScalingWaitTime.Get(dc),
 		PollerScalingDecisionsPerSecond:     dynamicconfig.MatchingPollerScalingDecisionsPerSecond.Get(dc),
 		PollerScalingTaskAddToDispatchRatio: dynamicconfig.MatchingPollerScalingTaskAddToDispatchRatio.Get(dc),
+		PollerScalingSyncMatchRatio:         dynamicconfig.MatchingPollerScalingSyncMatchRatio.Get(dc),
 		EnablePollerScalingDecisionMetrics:  dynamicconfig.MatchingEnablePollerScalingDecisionMetrics.Get(dc),
+		UseImprovedSignalsForPollerScaling:  dynamicconfig.MatchingUseImprovedSignalsForPollerScaling.Get(dc),
 
 		FairnessCounter:               dynamicconfig.MatchingFairnessCounter.Get(dc),
 		FairnessPassDither:            dynamicconfig.MatchingFairnessPassDither.Get(dc),
@@ -561,8 +567,14 @@ func newTaskQueueConfig(tq *tqid.TaskQueue, config *Config, ns namespace.Name) *
 		PollerScalingTaskAddToDispatchRatio: func() float64 {
 			return config.PollerScalingTaskAddToDispatchRatio(ns.String(), taskQueueName, taskType)
 		},
+		PollerScalingSyncMatchRatio: func() float64 {
+			return config.PollerScalingSyncMatchRatio(ns.String(), taskQueueName, taskType)
+		},
 		EnablePollerScalingDecisionMetrics: func() bool {
 			return config.EnablePollerScalingDecisionMetrics(ns.String(), taskQueueName, taskType)
+		},
+		UseImprovedSignalsForPollerScaling: func() bool {
+			return config.UseImprovedSignalsForPollerScaling(ns.String(), taskQueueName, taskType)
 		},
 		FairnessCounter: func() counter.CounterParams {
 			return config.FairnessCounter(ns.String(), taskQueueName, taskType)
